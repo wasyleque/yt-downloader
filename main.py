@@ -501,6 +501,11 @@ class DownloaderApp(ctk.CTk):
             # don't swallow everything: "only_download" lets a bad item be
             # skipped while real setup errors still surface.
             "ignoreerrors": "only_download",
+            # Some sites (YouTube especially) hand out media URLs that
+            # intermittently answer 403; re-extracting gets fresh ones.
+            "extractor_retries": 3,
+            "retries": 10,
+            "fragment_retries": 10,
         }
 
         if impersonate:
@@ -542,26 +547,31 @@ class DownloaderApp(ctk.CTk):
         # Try a plain request first. Some sites sit behind Cloudflare and reject
         # it with HTTP 403 based on the TLS/HTTP fingerprint; on failure, retry
         # once with browser impersonation (curl_cffi), which gets past that.
+        last_error = None
         try:
             self._extract(job.url, self._build_ydl_opts(job, False))
         except Exception as exc:  # noqa: BLE001
-            if job.cancel_requested:
-                self.event_queue.put(("error", job.id, str(exc)))
-                return
-            try:
-                self._extract(job.url, self._build_ydl_opts(job, True))
-            except Exception as exc2:  # noqa: BLE001
-                self.event_queue.put(("error", job.id, str(exc2)))
-                return
+            last_error = str(exc)
+            if not job.cancel_requested:
+                try:
+                    self._extract(job.url, self._build_ydl_opts(job, True))
+                    last_error = None
+                except Exception as exc2:  # noqa: BLE001
+                    last_error = str(exc2)
 
-        if not job.downloaded_any and not job.cancel_requested:
-            # Nothing was actually saved: e.g. a format needs merging and ffmpeg
-            # could not be used, or every item in the list failed. Don't report
-            # success silently — surface a clear, actionable error.
+        if job.downloaded_any:
+            # At least one file landed (a whole playlist may still log per-item
+            # errors via the hook); treat that as success.
+            self.event_queue.put(("finished", job.id))
+        elif job.cancel_requested:
+            self.event_queue.put(("error", job.id, self.t("cancelled_exception")))
+        elif last_error:
+            # A real failure (e.g. HTTP 403) — show it, not a generic guess.
+            self.event_queue.put(("error", job.id, last_error))
+        else:
+            # Extraction reported success yet nothing was saved: e.g. a format
+            # needs merging and ffmpeg could not be used.
             self.event_queue.put(("error", job.id, self.t("error_no_output")))
-            return
-
-        self.event_queue.put(("finished", job.id))
 
     def _progress_hook(self, job: DownloadJob, d: dict):
         if job.cancel_requested:
